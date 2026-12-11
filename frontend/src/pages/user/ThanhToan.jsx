@@ -1,0 +1,328 @@
+import { useEffect, useRef, useState } from 'react'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
+import api from '../../api/axios'
+import { useAuth } from '../../context/AuthContext'
+import { useCart } from '../../context/CartContext'
+import { imgUrl, vnd } from '../../data/products'
+import ProductImage from '../../components/user/ProductImage'
+import ConfirmDialog from '../../components/user/ConfirmDialog'
+import { layTinh, layXa, timTheoTen } from '../../data/diaChi'
+
+const PHONE = /^(0|\+84)\d{9}$/
+const EMPTY = { tenNguoiNhan: '', sdtNguoiNhan: '', tinhThanhPho: '', quanHuyen: '', xaPhuong: '', duong: '', ghiChu: '' }
+
+function useDebounced(value, ms) {
+    const [v, setV] = useState(value)
+    useEffect(() => {
+        const t = setTimeout(() => setV(value), ms)
+        return () => clearTimeout(t)
+    }, [value, ms])
+    return v
+}
+
+export default function ThanhToan() {
+    const { user } = useAuth()
+    const { items, canCheckout, clear, refresh, notices } = useCart()
+    const navigate = useNavigate()
+
+    const [form, setForm] = useState(EMPTY)
+    const [addresses, setAddresses] = useState([])
+    const [saveAddr, setSaveAddr] = useState(true)
+    const [codeInput, setCodeInput] = useState('')
+    const [applied, setApplied] = useState('')
+    const [codeMsg, setCodeMsg] = useState('')
+    const [quote, setQuote] = useState(null)
+    const [error, setError] = useState('')
+    const [busy, setBusy] = useState(false)
+    const [method, setMethod] = useState('COD')
+    const [tinhList, setTinhList] = useState([])
+    const [xaList, setXaList] = useState([])
+    const [maTinh, setMaTinh] = useState('')
+    const [diaChiMsg, setDiaChiMsg] = useState('')
+    const [calc, setCalc] = useState(false)
+    const lastTinh = useRef('')
+    const [confirmOrder, setConfirmOrder] = useState(false)    // hộp thoại xác nhận đặt hàng
+
+    const payload = items.map(i => ({ idBienThe: i.id, soLuong: i.soLuong }))
+    // Địa chỉ đổi thì tính lại phí ship (chờ 0,7 giây sau lần gõ cuối để không gọi liên tục)
+    const liveAddr = JSON.stringify([form.tinhThanhPho, form.xaPhuong, form.duong.trim()])
+    const addrKey = useDebounced(liveAddr, 700)
+    const key = JSON.stringify(payload) + '|' + applied + '|' + addrKey
+    const pending = calc || addrKey !== liveAddr
+
+    // Danh sách tỉnh/thành từ API địa chỉ
+    useEffect(() => {
+        layTinh().then(setTinhList)
+            .catch(() => setDiaChiMsg('Không tải được danh sách tỉnh/thành, vui lòng kiểm tra mạng rồi tải lại trang'))
+    }, [])
+
+    const chonTinh = async code => {
+        const t = tinhList.find(x => String(x.code) === String(code))
+        lastTinh.current = String(code)
+        setDiaChiMsg('')
+        setMaTinh(String(code))
+        setXaList([])
+        setForm(f => ({ ...f, tinhThanhPho: t ? t.name : '', xaPhuong: '' }))
+        if (!code) return
+        try {
+            const xs = await layXa(code)
+            if (lastTinh.current === String(code)) setXaList(xs)
+        } catch {
+            setDiaChiMsg('Không tải được danh sách phường/xã, vui lòng chọn lại tỉnh/thành')
+        }
+    }
+
+    // Áp địa chỉ đã lưu (lưu theo tên) vào hai ô chọn; địa chỉ theo địa giới cũ không khớp thì yêu cầu chọn lại
+    const apDungDiaChi = async a => {
+        setDiaChiMsg('')
+        try {
+            const ds = tinhList.length ? tinhList : await layTinh()
+            if (!tinhList.length) setTinhList(ds)
+            const t = timTheoTen(ds, a.tinhThanhPho)
+            if (!t) {
+                lastTinh.current = ''
+                setMaTinh(''); setXaList([])
+                setForm(f => ({ ...f, tinhThanhPho: '', xaPhuong: '', duong: a.duong }))
+                setDiaChiMsg('Địa chỉ đã lưu theo địa giới cũ, vui lòng chọn lại Tỉnh/Thành phố và Phường/Xã')
+                return
+            }
+            lastTinh.current = String(t.code)
+            const xs = await layXa(t.code)
+            if (lastTinh.current !== String(t.code)) return
+            const x = timTheoTen(xs, a.xaPhuong)
+            setMaTinh(String(t.code)); setXaList(xs)
+            setForm(f => ({ ...f, tinhThanhPho: t.name, xaPhuong: x ? x.name : '', duong: a.duong }))
+            if (!x) setDiaChiMsg('Phường/Xã của địa chỉ đã lưu đã đổi theo địa giới mới, vui lòng chọn lại Phường/Xã')
+        } catch {
+            setDiaChiMsg('Không tải được danh sách địa chỉ, vui lòng thử lại')
+        }
+    }
+
+    // Điền sẵn họ tên, số điện thoại và địa chỉ mặc định
+    useEffect(() => {
+        if (!user) return
+        let ignore = false
+        Promise.all([api.get('/user/tai-khoan'), api.get('/user/dia-chi')])
+            .then(([tk, dc]) => {
+                if (ignore) return
+                const def = dc.data[0]
+                setAddresses(dc.data)
+                setForm(f => ({ ...f, tenNguoiNhan: tk.data.hoVaTen, sdtNguoiNhan: tk.data.soDienThoai }))
+                if (def) apDungDiaChi(def)
+            })
+            .catch(() => {})
+        return () => { ignore = true }
+    }, [user?.id])
+
+    // Tính tiền ở server (giá, phí vận chuyển theo khoảng cách, mã giảm giá)
+    useEffect(() => {
+        if (!user || payload.length === 0) return
+        let ignore = false
+        const [tinh, xa, duong] = JSON.parse(addrKey)
+        setCalc(true)
+        api.post('/user/dat-hang/tinh-tien', {
+            items: payload, maGiamGia: applied || null,
+            tinhThanhPho: tinh || null, xaPhuong: xa || null, duong: duong || null,
+        })
+            .then(({ data }) => { if (!ignore) { setQuote(data); setError('') } })
+            .catch(e => {
+                if (ignore) return
+                const msg = e.response?.data?.message ?? 'Không tính được đơn hàng'
+                if (applied) { setApplied(''); setCodeMsg(msg) } else setError(msg)
+            })
+            .finally(() => { if (!ignore) setCalc(false) })
+        return () => { ignore = true }
+    }, [key, user?.id])
+
+    if (!user) return <Navigate to="/dang-nhap" replace state={{ from: '/thanh-toan' }} />
+
+    if (items.length === 0) {
+        return (
+            <div className="wrap">
+                <h1 className="page-title">Thanh toán</h1>
+                <p className="muted" style={{ marginBottom: 24 }}>Giỏ hàng của bạn đang trống.</p>
+                <Link to="/" className="btn">Tiếp tục mua sắm</Link>
+            </div>
+        )
+    }
+
+    const set = k => e => setForm(f => ({ ...f, [k]: e.target.value }))
+
+    const pickAddress = e => {
+        const a = addresses.find(x => String(x.id) === e.target.value)
+        if (a) apDungDiaChi(a)
+    }
+
+    const applyCode = () => { setCodeMsg(''); setApplied(codeInput.trim()) }
+    const removeCode = () => { setCodeMsg(''); setCodeInput(''); setApplied('') }
+
+    // Bấm "Đặt hàng": kiểm tra rồi hỏi xác nhận, chỉ gửi đơn khi khách bấm xác nhận
+    const submit = e => {
+        e.preventDefault()
+        setError('')
+        const phone = form.sdtNguoiNhan.replace(/\s+/g, '')
+        if (!PHONE.test(phone)) return setError('Số điện thoại không hợp lệ')
+        if (!canCheckout) return setError('Giỏ hàng có sản phẩm hết hàng hoặc không còn bán, vui lòng kiểm tra lại')
+        if (pending || !quote) return
+        setConfirmOrder(true)
+    }
+
+    const placeOrder = async () => {
+        const phone = form.sdtNguoiNhan.replace(/\s+/g, '')
+        setBusy(true)
+        try {
+            const { data } = await api.post('/user/dat-hang', {
+                ...form, sdtNguoiNhan: phone, maGiamGia: applied || null,
+                phuongThuc: method, luuDiaChi: saveAddr, items: payload,
+            })
+            clear()
+            if (method === 'QR') {
+                navigate(`/thanh-toan-qr/${data.maHoaDon}`, { replace: true })
+            } else {
+                navigate(`/dat-hang-thanh-cong/${data.maHoaDon}`, { replace: true, state: { tongTien: data.tongTien } })
+            }
+        } catch (err) {
+            setConfirmOrder(false)
+            setError(err.response?.data?.message ?? 'Không đặt được hàng. Kiểm tra backend đã chạy chưa.')
+            refresh()
+        } finally {
+            setBusy(false)
+        }
+    }
+
+    return (
+        <div className="wrap">
+            <h1 className="page-title">Thanh toán</h1>
+            <form className="cart-grid" onSubmit={submit}>
+                <div>
+                    <h2 className="sec">Thông tin giao hàng</h2>
+                    {addresses.length > 0 && (
+                        <label className="field">Chọn địa chỉ đã lưu
+                            <select onChange={pickAddress} defaultValue="">
+                                <option value="" disabled>-- Chọn --</option>
+                                {addresses.map(a => (
+                                    <option key={a.id} value={a.id}>
+                                        {[a.duong, a.xaPhuong, a.quanHuyen, a.tinhThanhPho].filter(Boolean).join(', ')}{a.macDinh ? ' (mặc định)' : ''}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                    )}
+                    <div className="form-grid">
+                        <label className="field">Họ tên người nhận
+                            <input value={form.tenNguoiNhan} onChange={set('tenNguoiNhan')} required maxLength={100} />
+                        </label>
+                        <label className="field">Số điện thoại
+                            <input value={form.sdtNguoiNhan} onChange={set('sdtNguoiNhan')} required maxLength={15} />
+                        </label>
+                        <label className="field">Tỉnh / Thành phố
+                            <select value={maTinh} onChange={e => chonTinh(e.target.value)} required>
+                                <option value="">-- Chọn Tỉnh / Thành phố --</option>
+                                {tinhList.map(t => <option key={t.code} value={t.code}>{t.name}</option>)}
+                            </select>
+                        </label>
+                        <label className="field">Phường / Xã
+                            <select value={form.xaPhuong} onChange={set('xaPhuong')} required disabled={!maTinh}>
+                                <option value="">-- Chọn Phường / Xã --</option>
+                                {xaList.map(x => <option key={x.code} value={x.name}>{x.name}</option>)}
+                            </select>
+                        </label>
+                        <label className="field wide">Số nhà, tên đường
+                            <input value={form.duong} onChange={set('duong')} required maxLength={100} />
+                            <small className="muted">Nhập càng chính xác thì phí vận chuyển tính theo khoảng cách càng sát.</small>
+                        </label>
+                        <label className="field wide">Ghi chú (không bắt buộc)
+                            <input value={form.ghiChu} onChange={set('ghiChu')} maxLength={255} />
+                        </label>
+                    </div>
+                    {diaChiMsg && <p className="warn">{diaChiMsg}</p>}
+                    <label className="check">
+                        <input type="checkbox" checked={saveAddr} onChange={e => setSaveAddr(e.target.checked)} /> Lưu địa chỉ này cho lần sau
+                    </label>
+
+                    <h2 className="sec">Phương thức thanh toán</h2>
+                    <label className={`pay ${method === 'COD' ? 'on' : ''}`}>
+                        <input type="radio" name="pt" checked={method === 'COD'} onChange={() => setMethod('COD')} />
+                        {' '}Thanh toán khi nhận hàng (COD)
+                    </label>
+                    <label className={`pay ${method === 'QR' ? 'on' : ''}`}>
+                        <input type="radio" name="pt" checked={method === 'QR'} onChange={() => setMethod('QR')} />
+                        {' '}Chuyển khoản bằng mã QR
+                        <small className="muted" style={{ display: 'block', marginLeft: 22 }}>
+                            Quét mã bằng ứng dụng ngân hàng, đơn được xác nhận thanh toán tự động.
+                        </small>
+                    </label>
+                </div>
+
+                <aside className="summary">
+                    <h2>Đơn hàng</h2>
+                    {items.map(({ id, soLuong, d }) => d && (
+                        <div className="mini" key={id}>
+                            <div className="cthumb sm"><ProductImage src={imgUrl(d.anhUrl)} color={d.mau?.hex} alt="" /></div>
+                            <div>
+                                <div>{d.tenSanPham ?? 'Sản phẩm không còn bán'}</div>
+                                {d.khaDung && <small className="muted">{d.mau.ten} / {d.size} × {soLuong}</small>}
+                                {d.khaDung && d.tonKho < soLuong && <div className="warn">{d.tonKho === 0 ? 'Đã hết hàng' : `Chỉ còn ${d.tonKho}`}</div>}
+                            </div>
+                            <span>{d.khaDung ? vnd(d.giaBan * soLuong) : ''}</span>
+                        </div>
+                    ))}
+
+                    <div className="code-row">
+                        <input placeholder="Mã giảm giá" value={codeInput} onChange={e => setCodeInput(e.target.value)} maxLength={20}
+                               disabled={!!applied} />
+                        {applied
+                            ? <button type="button" className="btn ghost" onClick={removeCode}>Bỏ mã</button>
+                            : <button type="button" className="btn ghost" onClick={applyCode} disabled={!codeInput.trim()}>Áp dụng</button>}
+                    </div>
+                    {codeMsg && <p className="warn">{codeMsg}</p>}
+                    {quote?.maGiamGia && <p className="ok">Đã áp dụng mã {quote.maGiamGia}</p>}
+
+                    {quote && (
+                        <>
+                            <div className="srow"><span>Tạm tính</span><span>{vnd(quote.tienTruocGiam)}</span></div>
+                            {quote.tienGiam > 0 && <div className="srow"><span>Giảm giá</span><span>− {vnd(quote.tienGiam)}</span></div>}
+                            <div className="srow">
+                                <span>
+                                    Phí vận chuyển
+                                    {quote.khoangCachKm != null && <small className="muted"> (≈ {quote.khoangCachKm.toLocaleString('vi-VN')} km)</small>}
+                                </span>
+                                <span>{quote.phiGiaoHang > 0 ? vnd(quote.phiGiaoHang) : 'Miễn phí'}</span>
+                            </div>
+                            {pending && <small className="muted" style={{ display: 'block', margin: '-4px 0 8px' }}>Đang tính phí vận chuyển...</small>}
+                            {!pending && quote.phiTamTinh && quote.phiGiaoHang > 0 && (
+                                <small className="muted" style={{ display: 'block', margin: '-4px 0 8px' }}>
+                                    {form.tinhThanhPho && form.xaPhuong
+                                        ? 'Chưa xác định được khoảng cách, tạm áp dụng phí cố định.'
+                                        : 'Chọn Tỉnh/Thành phố và Phường/Xã để tính phí theo khoảng cách.'}
+                                </small>
+                            )}
+                            <div className="srow total"><span>Tổng cộng</span><span>{vnd(quote.tongTien)}</span></div>
+                        </>
+                    )}
+
+                    {error && <p className="warn">{error}</p>}
+                    {notices.length > 0 && <p className="warn">Số lượng trong giỏ vừa thay đổi theo tồn kho. Vui lòng đọc thông báo phía trên và bấm “Đã hiểu” trước khi đặt hàng.</p>}
+                    <button className="btn full" disabled={busy || !canCheckout || !quote || pending || notices.length > 0}>
+                        {busy ? 'Đang đặt hàng...' : method === 'QR' ? 'Đặt hàng và thanh toán' : 'Đặt hàng'}
+                    </button>
+                    <p style={{ marginTop: 14 }}><Link to="/gio-hang" className="link">Quay lại giỏ hàng</Link></p>
+                </aside>
+            </form>
+            <ConfirmDialog
+                open={confirmOrder} busy={busy}
+                title="Xác nhận đặt hàng?"
+                confirmText={method === 'QR' ? 'Xác nhận và thanh toán' : 'Xác nhận đặt hàng'} cancelText="Quay lại"
+                onCancel={() => setConfirmOrder(false)} onConfirm={placeOrder}>
+                <p>Vui lòng kiểm tra lại thông tin trước khi đặt hàng.</p>
+                <dl className="cd-sum">
+                    <div><dt>Người nhận</dt><dd>{form.tenNguoiNhan} · {form.sdtNguoiNhan}</dd></div>
+                    <div><dt>Giao đến</dt><dd>{[form.duong, form.xaPhuong, form.tinhThanhPho].filter(Boolean).join(', ')}</dd></div>
+                    <div><dt>Thanh toán</dt><dd>{method === 'QR' ? 'Chuyển khoản bằng mã QR' : 'Thanh toán khi nhận hàng (COD)'}</dd></div>
+                    <div><dt>Tổng tiền</dt><dd><b>{quote ? vnd(quote.tongTien) : ''}</b></dd></div>
+                </dl>
+                {method === 'QR' && <p className="muted">Sau khi đặt, bạn sẽ được chuyển sang trang quét mã QR. Đơn chưa thanh toán trong thời hạn sẽ tự hủy.</p>}
+            </ConfirmDialog>
+        </div>
+    )
+}
